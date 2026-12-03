@@ -1,32 +1,70 @@
 // scripts/build.js
-// Build static product pages for thecharmedcardinal.com from Etsy RSS.
+// Builds thecharmedcardinal.com's product pages from the shop's Etsy RSS feed.
+//
+//   node scripts/build.js
+//
+// No npm packages needed. What it does:
+// - Fetches https://www.etsy.com/shop/thecharmedcardinal/rss (the active listings).
+// - Merges them into data/products.json, which keeps every product ever seen.
+//   Listings that drop out of the feed are marked "active": false and leave the site.
+// - Writes one page per active product, the shop page, the category pages, the
+//   homepage's featured grid (from templates/home.html) and sitemap.xml.
+// - Turns every old/duplicate product URL into a redirect, so old links keep working.
+// - Adds Google Analytics to every page when data/site.json has a "gaId".
+//
+// Hand-written pages (about.html, blog/) are never regenerated; the build only
+// refreshes their analytics block.
 
 const fs = require("fs");
 const path = require("path");
 const https = require("https");
-const Parser = require("rss-parser");
 
 const DOMAIN = "https://thecharmedcardinal.com";
 const SHOP_URL = "https://www.etsy.com/shop/thecharmedcardinal";
 const RSS_URL = `${SHOP_URL}/rss`;
+const SITE_NAME = "The Charmed Cardinal";
 
-const OUT_ROOT = path.join(__dirname, "..");
-const ASSET_PRODUCT_DIR = path.join(OUT_ROOT, "assets", "products");
-const DATA_DIR = path.join(OUT_ROOT, "data");
+const ROOT = path.join(__dirname, "..");
+const PRODUCTS_DIR = path.join(ROOT, "products");
+const IMG_DIR = path.join(ROOT, "assets", "products");
+const DATA_FILE = path.join(ROOT, "data", "products.json");
+const SITE_FILE = path.join(ROOT, "data", "site.json");
+const HOME_TEMPLATE = path.join(ROOT, "templates", "home.html");
+const HAND_PAGES = ["about.html", "blog/index.html", "blog/style-your-porch-with-garden-flags.html"];
 
-// ----------------- Small helpers -----------------
+const IMAGE_SIZE = "1080xN"; // Etsy image size: big enough for Pinterest and link previews
+const CATEGORY_PAGES = ["garden-flags", "digital-patterns", "home-and-gifts"];
 
-function ensureDir(p) {
-  fs.mkdirSync(p, { recursive: true });
+const CATEGORIES = {
+  "garden-flag": {
+    label: "Garden Flags",
+    slug: "garden-flags",
+    intro:
+      "Double-sided decorative garden flags for porches, patios, balconies and front yards, featuring plants, dogs, pollinators and earth-friendly messages. Original hand-drawn art.",
+  },
+  "digital-pattern": {
+    label: "Digital Seamless Patterns",
+    slug: "digital-patterns",
+    intro:
+      "High-resolution (400 DPI) seamless repeating patterns for fabric, wrapping paper, print-on-demand products and craft projects. Instant download in PDF, JPEG and PNG.",
+  },
+  "home-gift": {
+    label: "Home & Gifts",
+    slug: "home-and-gifts",
+    intro: "Tote bags, doormats and other gifts featuring The Charmed Cardinal's original hand-drawn art.",
+  },
+};
+
+// ----------------- small helpers -----------------
+
+const read = (p) => fs.readFileSync(p, "utf8");
+function write(p, s) {
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, s);
 }
 
-function writeFile(p, contents) {
-  ensureDir(path.dirname(p));
-  fs.writeFileSync(p, contents);
-}
-
-function escapeHtml(str = "") {
-  return String(str)
+function escapeHtml(s = "") {
+  return String(s)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -34,212 +72,193 @@ function escapeHtml(str = "") {
     .replace(/'/g, "&#39;");
 }
 
-// Decode a few common HTML entities coming from RSS
-function decodeEntities(str = "") {
-  return String(str)
+function decodeEntities(s = "") {
+  return String(s)
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)))
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, "&")
+    .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">");
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
 }
 
-function truncate(str = "", max = 140) {
-  const s = String(str).trim();
-  if (s.length <= max) return s;
-  return s.slice(0, max).replace(/\s+\S*$/, "") + "…";
+function truncate(s = "", max = 155) {
+  const t = String(s).replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  return t.slice(0, max).replace(/\s+\S*$/, "") + "…";
 }
 
-// Very simple "guess" for type from title/description
-function inferType(title, description) {
-  const t = (title + " " + description).toLowerCase();
-  if (t.includes("pattern")) return "digital-pattern";
-  if (t.includes("seamless")) return "digital-pattern";
+function slugify(s) {
+  return s
+    .toLowerCase()
+    .replace(/['’"“”]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+// Etsy titles are keyword lists ("X, Y, Z by TheCharmedCardinal"). Make a short,
+// readable name for the page title/heading; the full Etsy title stays in the data.
+function shortTitle(etsyTitle) {
+  let t = etsyTitle
+    .replace(/\s+by TheCharmedCardinal\s*$/i, "")
+    .replace(/^Customization Available!\s*/i, "")
+    .replace(/\s*\([^)]*\)/g, "")
+    .trim();
+  const parts = t.split(/\s*,\s*/).filter(Boolean);
+  let name = parts[0] || t;
+  if (name.length > 60 && name.includes(" - ")) {
+    const [head, ...rest] = name.split(" - ");
+    // "Garden Flag - "Bring Back Human Decency" ..." → keep the distinctive part too
+    name = head.split(/\s+/).length <= 2 ? `${head} – ${rest.join(" - ")}` : head;
+  }
+  if (name.length > 60) name = truncate(name, 60).replace(/…$/, "");
+  const extra = parts[1];
+  if (extra && extra.split(/\s+/).length >= 2 && name.length + extra.length + 3 <= 60) {
+    name = `${name} – ${extra}`;
+  }
+  return name;
+}
+
+function inferType(title) {
+  const t = title.toLowerCase();
+  if (t.includes("seamless") || t.includes("pattern")) return "digital-pattern";
+  if (/\b(tote|bag|doormat|door mat|welcome mat|pillow|mug)\b/.test(t)) return "home-gift";
   return "garden-flag";
 }
 
-function slugFromTitleAndId(title, id) {
-  const base = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return `${base || "product"}-${id}`;
-}
-
-function extractPrice(description = "") {
-  const m = description.match(/(\d+(?:\.\d{2})?)\s*USD/i);
-  if (!m) return null;
-  return `${m[1]} USD`;
-}
-
-function stripLeadingPrice(description = "") {
-  return description.replace(/^\s*\d+(?:\.\d{2})?\s*USD\s*/i, "").trim();
-}
-
-// Download binary file (image) to destPath
-function downloadBinary(url, destPath) {
+function get(url) {
   return new Promise((resolve, reject) => {
-    ensureDir(path.dirname(destPath));
-
     https
-      .get(url, (res) => {
-        if (
-          res.statusCode >= 300 &&
-          res.statusCode < 400 &&
-          res.headers.location
-        ) {
+      .get(url, { headers: { "User-Agent": "Mozilla/5.0 (thecharmedcardinal.com site build)" } }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          return resolve(downloadBinary(res.headers.location, destPath));
+          return resolve(get(new URL(res.headers.location, url).href));
         }
-
         if (res.statusCode !== 200) {
           res.resume();
-          return reject(
-            new Error(`Image download failed: ${res.statusCode} for ${url}`)
-          );
+          return reject(new Error(`HTTP ${res.statusCode} for ${url}`));
         }
-
-        const fileStream = fs.createWriteStream(destPath);
-        res.pipe(fileStream);
-        fileStream.on("finish", () => {
-          fileStream.close(() => resolve(destPath));
-        });
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve(Buffer.concat(chunks)));
       })
       .on("error", reject);
   });
 }
 
-// ----------------- RSS → product objects -----------------
+// ----------------- Etsy RSS -----------------
 
-async function fetchRssItems() {
-  const parser = new Parser({
-    customFields: {
-      item: ["content:encoded", "media:content"],
-    },
-  });
+function parseRss(xml) {
+  const items = [];
+  for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/g)) {
+    const tag = (name) => {
+      const r = m[1].match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`));
+      return r ? r[1].trim() : "";
+    };
+    const link = decodeEntities(tag("link"));
+    const id = (link.match(/\/listing\/(\d+)/) || [])[1];
+    if (!id) continue;
 
-  console.log(`→ Fetching Etsy RSS: ${RSS_URL}`);
-  const feed = await parser.parseURL(RSS_URL);
-  console.log(`✓ RSS items found: ${feed.items.length}`);
-  return feed.items;
-}
+    // The description is HTML escaped inside XML, and Etsy escapes quotes twice.
+    const html = decodeEntities(tag("description"));
+    const image = (html.match(/<img[^>]+src="([^"]+)"/) || [])[1] || null;
+    const price = (html.match(/<p class="price">\s*([\d.,]+)\s*USD/) || [])[1] || null;
+    const descHtml = (html.match(/<p class="description">([\s\S]*?)<\/p>\s*$/) || [])[1] || "";
+    const description = decodeEntities(
+      decodeEntities(descHtml.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
+    ).trim();
+    const title = decodeEntities(decodeEntities(tag("title")));
 
-function extractImageUrlFromItem(item) {
-  // 1) enclosure
-  if (item.enclosure && item.enclosure.url) return item.enclosure.url;
-
-  // 2) media:content (rss-parser may map it oddly, so fall back to raw fields)
-  const mc = item["media:content"];
-  if (mc && mc.$ && mc.$.url) return mc.$.url;
-
-  // 3) look inside encoded HTML for an Etsy static image
-  const html = item["content:encoded"] || item.content || "";
-  const m = html.match(/https:\/\/i\.etsystatic\.com\/[^"']+\.jpg/i);
-  if (m) return m[0];
-
-  return null;
-}
-
-function buildProductsFromRss(items) {
-  const products = [];
-
-  items.forEach((item, idx) => {
-    const link = item.link || "";
-    const idMatch = link.match(/\/listing\/(\d+)/);
-    const id = idMatch ? idMatch[1] : String(idx + 1);
-
-    const rawTitle = decodeEntities(item.title || "Untitled product");
-    const rawDescription = decodeEntities(
-      item.contentSnippet || item.content || ""
-    );
-
-    const price = extractPrice(rawDescription);
-    const descriptionBody = stripLeadingPrice(rawDescription);
-    const description =
-      descriptionBody ||
-      "A handcrafted design from The Charmed Cardinal on Etsy.";
-
-    const type = inferType(rawTitle, description);
-    const slug = slugFromTitleAndId(rawTitle, id);
-    const imageRemote = extractImageUrlFromItem(item);
-
-    products.push({
+    items.push({
       id,
-      slug,
-      title: rawTitle,
+      etsyTitle: title,
       description,
-      price,
-      etsy: link || SHOP_URL,
-      type,
-      tags: [],
-      imageRemote,
-      imageWebPath: null,
-      imageAbsUrl: null,
+      price: price ? price.replace(",", "") : null,
+      etsy: `https://www.etsy.com/listing/${id}`,
+      imageRemote: image ? image.replace(/il_\d+xN|il_fullxfull/, `il_${IMAGE_SIZE}`) : null,
+      updated: new Date(tag("pubDate")).toISOString().slice(0, 10),
     });
-  });
-
-  console.log(`✓ Parsed products from RSS: ${products.length}`);
-  return products;
-}
-
-// Download each product's image into assets/products and attach paths
-async function hydrateProductImages(products) {
-  ensureDir(ASSET_PRODUCT_DIR);
-
-  for (const p of products) {
-    if (!p.imageRemote) {
-      console.warn(`⚠ No image URL for "${p.title}"`);
-      continue;
-    }
-
-    // Use JPG; Etsy’s URLs are JPG in practice
-    const filename = `${p.slug}.jpg`;
-    const destPath = path.join(ASSET_PRODUCT_DIR, filename);
-
-    if (!fs.existsSync(destPath)) {
-      console.log(`→ Downloading image for "${p.title}": ${p.imageRemote}`);
-      try {
-        await downloadBinary(p.imageRemote, destPath);
-      } catch (err) {
-        console.warn(
-          `⚠ Failed to download image for "${p.title}": ${err.message}`
-        );
-        continue;
-      }
-    }
-
-    const webPath = `/assets/products/${filename}`;
-    p.imageWebPath = webPath;
-    p.imageAbsUrl = `${DOMAIN}${webPath}`;
   }
+  return items;
 }
 
-// ----------------- Layout + UI helpers -----------------
+// ----------------- product data -----------------
 
-function renderLayout({ title, description, bodyHtml, canonical }) {
-  const safeTitle = escapeHtml(title);
-  const safeDesc = escapeHtml(description);
+function loadProducts() {
+  if (!fs.existsSync(DATA_FILE)) return [];
+  const data = JSON.parse(read(DATA_FILE));
+  return data.map((p) => {
+    if (p.id) return p;
+    // Upgrade the original (2025) data format, which had no id or etsyTitle.
+    const id = (p.slug.match(/(\d{8,})$/) || [])[1];
+    return {
+      id,
+      etsyTitle: p.title,
+      description: p.description,
+      price: p.price ? String(p.price).replace(/\s*USD/i, "") : null,
+      etsy: `https://www.etsy.com/listing/${id}`,
+      imageRemote: null,
+      updated: null,
+      active: true,
+    };
+  });
+}
 
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>${safeTitle}</title>
-  <meta name="description" content="${safeDesc}" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <link rel="canonical" href="${canonical}" />
+function finalize(p) {
+  const name = shortTitle(p.etsyTitle);
+  return {
+    ...p,
+    name,
+    type: p.type || inferType(p.etsyTitle),
+    slug: `${slugify(name)}-${p.id}`,
+  };
+}
 
-  <link rel="stylesheet" href="/styles.css" />
-  <link rel="icon" type="image/png" href="/assets/favicon.png" />
+async function downloadImage(p) {
+  const file = `${p.slug}.jpg`;
+  const dest = path.join(IMG_DIR, file);
+  if (!fs.existsSync(dest) && p.imageRemote) {
+    try {
+      write(dest, await get(p.imageRemote));
+      console.log(`  ↓ image ${file}`);
+    } catch (e) {
+      console.warn(`  ⚠ image failed for ${p.name}: ${e.message}`);
+    }
+  }
+  return fs.existsSync(dest) ? `/assets/products/${file}` : null;
+}
 
-  <meta property="og:title" content="${safeTitle}" />
-  <meta property="og:description" content="${safeDesc}" />
-  <meta property="og:type" content="website" />
-  <meta property="og:url" content="${canonical}" />
-  <meta property="og:image" content="${DOMAIN}/assets/og-image.png" />
-</head>
-<body>
-  <header class="site-header">
+// ----------------- HTML -----------------
+
+function analyticsBlock(gaId) {
+  if (!gaId) return "<!-- analytics:start --><!-- analytics:end -->";
+  return `<!-- analytics:start -->
+  <script async src="https://www.googletagmanager.com/gtag/js?id=${gaId}"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', '${gaId}');
+    // Clicks through to Etsy are the site's "sales", so log them.
+    document.addEventListener('click', function (e) {
+      var a = e.target.closest && e.target.closest('a[href*="etsy.com"]');
+      if (a) gtag('event', 'etsy_click', { link_url: a.href, page_path: location.pathname, transport_type: 'beacon' });
+    }, true);
+  </script>
+  <!-- analytics:end -->`;
+}
+
+function setAnalytics(html, gaId) {
+  const block = analyticsBlock(gaId);
+  if (/<!-- analytics:start -->[\s\S]*?<!-- analytics:end -->/.test(html)) {
+    return html.replace(/<!-- analytics:start -->[\s\S]*?<!-- analytics:end -->/, block);
+  }
+  return html.replace("</head>", `  ${block}\n</head>`);
+}
+
+const HEADER = `  <header class="site-header">
     <div class="logo-wrap">
       <a href="/" class="logo-link">
         <img src="/assets/favicon.png" alt="The Charmed Cardinal logo" class="logo-img" />
@@ -254,373 +273,368 @@ function renderLayout({ title, description, bodyHtml, canonical }) {
       <a href="/shop.html">Shop</a>
       <a href="/about.html">About</a>
       <a href="/blog/">Blog</a>
-      <a href="/index.html#contact">Contact</a>
+      <a href="${SHOP_URL}" target="_blank" rel="noopener noreferrer">Etsy Shop</a>
     </nav>
-  </header>
+  </header>`;
+
+const FOOTER = `  <footer class="site-footer">
+    <p>&copy; <span class="js-year">${new Date().getFullYear()}</span> The Charmed Cardinal · <a href="${SHOP_URL}" target="_blank" rel="noopener noreferrer">Shop on Etsy</a></p>
+    <script>document.querySelectorAll('.js-year').forEach(function (el) { el.textContent = new Date().getFullYear(); });</script>
+  </footer>`;
+
+function layout({ title, description, canonical, image, ogType = "website", headExtra = "", body }) {
+  const t = escapeHtml(title);
+  const d = escapeHtml(truncate(description, 160));
+  const img = image || `${DOMAIN}/assets/og-image.png`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>${t}</title>
+  <meta name="description" content="${d}" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="canonical" href="${canonical}" />
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" type="image/png" href="/assets/favicon.png" />
+  <meta property="og:site_name" content="${SITE_NAME}" />
+  <meta property="og:title" content="${t}" />
+  <meta property="og:description" content="${d}" />
+  <meta property="og:type" content="${ogType}" />
+  <meta property="og:url" content="${canonical}" />
+  <meta property="og:image" content="${img}" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${t}" />
+  <meta name="twitter:description" content="${d}" />
+  <meta name="twitter:image" content="${img}" />
+${headExtra}
+</head>
+<body>
+${HEADER}
 
   <main>
-${bodyHtml}
+${body}
   </main>
 
-  <footer class="site-footer">
-    <p>&copy; ${new Date().getFullYear()} The Charmed Cardinal</p>
-  </footer>
+${FOOTER}
 </body>
-</html>`;
+</html>
+`;
 }
 
-function renderBreadcrumb(items) {
-  return `
-  <nav class="breadcrumb" aria-label="Breadcrumb">
+function breadcrumb(items) {
+  return `  <nav class="breadcrumb" aria-label="Breadcrumb">
     ${items
-      .map((item, idx) => {
-        if (!item.href || idx === items.length - 1) {
-          return `<span>${escapeHtml(item.label)}</span>`;
-        }
-        return `<a href="${item.href}">${escapeHtml(item.label)}</a> &raquo; `;
-      })
+      .map((it, i) =>
+        !it.href || i === items.length - 1
+          ? `<span>${escapeHtml(it.label)}</span>`
+          : `<a href="${it.href}">${escapeHtml(it.label)}</a> &raquo; `
+      )
       .join("")}
   </nav>`;
 }
 
-function renderProductCard(product) {
-  const href = `/products/${product.slug}.html`;
-  const title = escapeHtml(product.title);
-  const desc = escapeHtml(truncate(product.description, 140));
-  const priceHtml = product.price
-    ? `<div class="card-price">${escapeHtml(product.price)}</div>`
-    : "";
+// Short blurb for cards and meta descriptions: skip a leading Etsy keyword line
+// ("X Seamless Pattern, Print Ready, PDF, JPEG, PNG") and the dashed dividers.
+function summary(p) {
+  const lines = p.description.split("\n").map((l) => l.trim()).filter((l) => l && !/^-{3,}$/.test(l));
+  const keywordLine = lines.length > 1 && (lines[0].match(/,/g) || []).length >= 2 && !/[.!]$/.test(lines[0]);
+  if (keywordLine && /^one of a kind/i.test(lines[1] || "")) {
+    // Digital patterns: the rest is the same boilerplate on every listing, so describe
+    // the pattern from its keyword line instead (minus file formats).
+    const what = lines[0]
+      .split(/\s*,\s*/)
+      .map((part) => part.replace(/[\s.,;]+$/, ""))
+      .filter((part) => part && !/^(pdf|jpe?g|png|\d+\s*dpi|\d+\s*x\s*\d+\s*px|print ready)$/i.test(part))
+      .join(", ");
+    return `${what}. Original hand-drawn design, not AI. Instant digital download (PDF, JPEG, PNG, 400 DPI) for personal and commercial use.`;
+  }
+  if (keywordLine) lines.shift();
+  return lines.join(" ");
+}
 
-  const imgSrc =
-    product.imageWebPath || "/assets/og-image.png"; // defensive fallback
+const priceText = (p) => (p.price ? `$${Number(p.price).toFixed(2)}` : "");
 
+function card(p) {
+  const href = `/products/${p.slug}.html`;
   return `
   <article class="card">
     <a href="${href}" class="card-link-wrap">
       <div class="thumb">
-        <img src="${imgSrc}" alt="${title}" loading="lazy" />
+        <img src="${p.image || "/assets/og-image.png"}" alt="${escapeHtml(p.name)}" loading="lazy" />
       </div>
     </a>
     <div class="card-body">
-      <h3 class="card-title"><a href="${href}">${title}</a></h3>
-      ${priceHtml}
-      <p class="card-desc">${desc}</p>
+      <h3 class="card-title"><a href="${href}">${escapeHtml(p.name)}</a></h3>
+      ${p.price ? `<div class="card-price">${priceText(p)}</div>` : ""}
+      <p class="card-desc">${escapeHtml(truncate(summary(p), 120))}</p>
       <a class="card-link" href="${href}">View details →</a>
     </div>
   </article>`;
 }
 
-// ----------------- Page renderers -----------------
+// Plain text from Etsy → paragraphs and bullet lists.
+function descriptionHtml(text) {
+  return text
+    .split(/\n{2,}/)
+    .map((block) => {
+      const lines = block.split("\n").map((l) => l.trim()).filter((l) => l && !/^-{3,}$/.test(l));
+      if (!lines.length) return "";
+      const bullets = lines.filter((l) => /^[-•*]\s+/.test(l));
+      if (bullets.length && bullets.length >= lines.length - 1 && (bullets.length >= 2 || lines.length === 2)) {
+        const heading = lines[0] && !/^[-•*]\s+/.test(lines[0]) ? `<h2 class="product-subhead">${escapeHtml(lines[0])}</h2>` : "";
+        return `${heading}<ul>${bullets.map((b) => `<li>${escapeHtml(b.replace(/^[-•*]\s+/, ""))}</li>`).join("")}</ul>`;
+      }
+      return `<p>${lines.map(escapeHtml).join("<br />")}</p>`;
+    })
+    .join("\n        ");
+}
 
-function renderProductPage(product) {
-  const url = `${DOMAIN}/products/${product.slug}.html`;
+function productPage(p, gaId) {
+  const cat = CATEGORIES[p.type];
+  const url = `${DOMAIN}/products/${p.slug}.html`;
+  const imageAbs = p.image ? `${DOMAIN}${p.image}` : null;
+  const jsonLd = {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    name: p.name,
+    description: truncate(summary(p), 500),
+    sku: p.id,
+    url,
+    ...(imageAbs ? { image: [imageAbs] } : {}),
+    brand: { "@type": "Brand", name: SITE_NAME },
+    category: cat.label,
+    ...(p.price
+      ? {
+          offers: {
+            "@type": "Offer",
+            price: Number(p.price).toFixed(2),
+            priceCurrency: "USD",
+            availability: "https://schema.org/InStock",
+            url: p.etsy,
+          },
+        }
+      : {}),
+  };
+  const headExtra = [
+    p.price ? `  <meta property="product:price:amount" content="${Number(p.price).toFixed(2)}" />` : "",
+    p.price ? `  <meta property="product:price:currency" content="USD" />` : "",
+    `  <script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, "\\u003c")}</script>`,
+    `  ${analyticsBlock(gaId)}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 
-  const imgSrc =
-    product.imageWebPath || "/assets/og-image.png";
-
-  const priceHtml = product.price
-    ? `<p class="price">${escapeHtml(product.price)}</p>`
-    : "";
-
-  const typeLabel =
-    product.type === "digital-pattern" ? "Digital Pattern" : "Garden Flag / Outdoor Decor";
-
-  const bodyHtml = `
-  <section>
-    ${renderBreadcrumb([
-      { label: "Home", href: "/" },
-      { label: "Shop", href: "/shop.html" },
-      {
-        label:
-          product.type === "digital-pattern"
-            ? "Digital Patterns"
-            : "Garden Flags",
-        href:
-          product.type === "digital-pattern"
-            ? "/products/digital-patterns.html"
-            : "/products/garden-flags.html",
-      },
-      { label: product.title },
-    ])}
+  const body = `  <section>
+${breadcrumb([
+  { label: "Home", href: "/" },
+  { label: "Shop", href: "/shop.html" },
+  { label: cat.label, href: `/products/${cat.slug}.html` },
+  { label: p.name },
+])}
     <div class="product-page">
       <div class="product-image">
-        <img src="${imgSrc}" alt="${escapeHtml(product.title)}" />
+        <img src="${p.image || "/assets/og-image.png"}" alt="${escapeHtml(p.name)}" />
       </div>
       <div class="product-info">
-        <h1>${escapeHtml(product.title)}</h1>
-        ${priceHtml}
-        <p>${escapeHtml(product.description)}</p>
-        <p><strong>Category:</strong> ${escapeHtml(typeLabel)}</p>
-        <a href="${product.etsy}" target="_blank" rel="noopener noreferrer" class="etsy-btn">
-          View on Etsy →
-        </a>
-        <p style="margin-top: 10px;">
-          <a href="/shop.html">← Back to shop</a>
-        </p>
+        <h1>${escapeHtml(p.name)}</h1>
+        ${p.price ? `<p class="price">${priceText(p)}</p>` : ""}
+        <a href="${p.etsy}" target="_blank" rel="noopener noreferrer" class="etsy-btn">Buy on Etsy →</a>
+        ${descriptionHtml(p.description)}
+        <p><strong>Category:</strong> <a href="/products/${cat.slug}.html">${escapeHtml(cat.label)}</a></p>
+        <a href="${p.etsy}" target="_blank" rel="noopener noreferrer" class="etsy-btn">Buy on Etsy →</a>
+        <p style="margin-top: 10px;"><a href="/shop.html">← Back to shop</a></p>
       </div>
     </div>
   </section>`;
 
-  return renderLayout({
-    title: `${product.title} | The Charmed Cardinal`,
-    description: product.description,
-    bodyHtml,
+  return layout({
+    title: `${p.name} | ${SITE_NAME}`,
+    description: summary(p),
     canonical: url,
+    image: imageAbs,
+    ogType: "product",
+    headExtra,
+    body,
   });
 }
 
-function renderCategoryPage({ title, slug, intro, items }) {
-  const url = `${DOMAIN}/products/${slug}.html`;
-  const cardsHtml = items.map(renderProductCard).join("");
-
-  const bodyHtml = `
-  <section>
-    ${renderBreadcrumb([
-      { label: "Home", href: "/" },
-      { label: "Shop", href: "/shop.html" },
-      { label: title },
-    ])}
-    <h1>${escapeHtml(title)}</h1>
-    <p class="section-intro">${escapeHtml(intro)}</p>
-    <div class="card-grid">
-      ${cardsHtml}
+function categoryPage(type, items, gaId) {
+  const cat = CATEGORIES[type];
+  const body = `  <section>
+${breadcrumb([{ label: "Home", href: "/" }, { label: "Shop", href: "/shop.html" }, { label: cat.label }])}
+    <h1>${escapeHtml(cat.label)}</h1>
+    <p class="section-intro">${escapeHtml(cat.intro)}</p>
+    <div class="card-grid">${items.map(card).join("")}
     </div>
   </section>`;
-
-  return renderLayout({
-    title: `${title} | The Charmed Cardinal`,
-    description: intro,
-    bodyHtml,
-    canonical: url,
+  return layout({
+    title: `${cat.label} | ${SITE_NAME}`,
+    description: cat.intro,
+    canonical: `${DOMAIN}/products/${cat.slug}.html`,
+    image: items[0] && items[0].image ? `${DOMAIN}${items[0].image}` : null,
+    headExtra: `  ${analyticsBlock(gaId)}`,
+    body,
   });
 }
 
-function renderShopPage(gardenFlags, digitalPatterns) {
-  const url = `${DOMAIN}/shop.html`;
-
-  const bodyHtml = `
-  <section>
-    ${renderBreadcrumb([
-      { label: "Home", href: "/" },
-      { label: "Shop" },
-    ])}
+function shopPage(groups, gaId) {
+  const sections = Object.keys(CATEGORIES)
+    .filter((type) => groups[type].length)
+    .map(
+      (type, i) => `
+    <h2${i ? ' style="margin-top: 3rem;"' : ""}><a href="/products/${CATEGORIES[type].slug}.html">${escapeHtml(CATEGORIES[type].label)}</a></h2>
+    <div class="card-grid">${groups[type].map(card).join("")}
+    </div>`
+    )
+    .join("\n");
+  const body = `  <section>
+${breadcrumb([{ label: "Home", href: "/" }, { label: "Shop" }])}
     <h1>Shop The Charmed Cardinal</h1>
     <p class="section-intro">
-      Browse nature-inspired garden flags and digital seamless patterns. Click any design to view details and shop directly on Etsy.
+      Browse nature-inspired garden flags, gifts and digital seamless patterns. Click any design to see details, then buy securely on Etsy.
     </p>
-
-    <h2>Garden Flags</h2>
-    <div class="card-grid">
-      ${gardenFlags.map(renderProductCard).join("")}
-    </div>
-
-    <h2 style="margin-top: 3rem;">Digital Seamless Patterns</h2>
-    <div class="card-grid">
-      ${digitalPatterns.map(renderProductCard).join("")}
-    </div>
+${sections}
   </section>`;
-
-  return renderLayout({
-    title: "Shop | The Charmed Cardinal",
-    description:
-      "Shop garden flags and digital seamless patterns designed by The Charmed Cardinal.",
-    bodyHtml,
-    canonical: url,
+  return layout({
+    title: `Shop Garden Flags & Seamless Patterns | ${SITE_NAME}`,
+    description: "Shop original hand-drawn garden flags, tote bags and digital seamless patterns from The Charmed Cardinal, sold on Etsy.",
+    canonical: `${DOMAIN}/shop.html`,
+    headExtra: `  ${analyticsBlock(gaId)}`,
+    body,
   });
 }
 
-function renderHomePage(products) {
-  const url = `${DOMAIN}/`;
-  const featured = products.slice(0, 6);
-
-  const bodyHtml = `
-<section class="hero">
-  <div class="hero-inner">
-    <img src="/assets/og-image.png" alt="The Charmed Cardinal Featured Artwork">
-    <div class="hero-text">
-      <h1>Welcome to The Charmed Cardinal</h1>
-      <p>Handcrafted garden flags, seamless patterns, and nature-inspired designs.</p>
-      <a href="/shop.html" class="hero-btn">Shop Now →</a>
-    </div>
-  </div>
-</section>
-
-
-    <section class="featured">
-      <h2>Featured Products</h2>
-      <div class="card-grid">
-        ${featured.map(renderProductCard).join("")}
-      </div>
-      <p class="section-footnote">
-        <a href="/shop.html">View all products →</a>
-      </p>
-  </section>`;
-
-  return renderLayout({
-    title: "The Charmed Cardinal – Garden Flags & Seamless Patterns",
-    description:
-      "Nature-inspired garden flags, porch decor, and digital seamless patterns from The Charmed Cardinal. Shop cozy outdoor designs and printable patterns.",
-    bodyHtml,
-    canonical: url,
-  });
-}
-
-function renderBlogIndexPage() {
-  const url = `${DOMAIN}/blog/`;
-
-  const bodyHtml = `
-  <section>
-    ${renderBreadcrumb([
-      { label: "Home", href: "/" },
-      { label: "Blog" },
-    ])}
-    <h1>Blog</h1>
-    <p class="section-intro">
-      Styling ideas, porch inspiration, and tips for decorating with garden flags and patterns.
-    </p>
-    <ul class="blog-list">
-      <li>
-        <a href="/blog/style-your-porch-with-garden-flags.html">
-          Style Your Porch with Garden Flags
-        </a>
-      </li>
-    </ul>
-  </section>`;
-
-  return renderLayout({
-    title: "Blog | The Charmed Cardinal",
-    description:
-      "Styling tips and ideas for decorating your porch with garden flags and seasonal designs.",
-    bodyHtml,
-    canonical: url,
-  });
-}
-
-// ----------------- Sitemap -----------------
-
-function buildSitemap(products) {
-  const staticPages = [
-    "",
-    "index.html",
-    "about.html",
-    "shop.html",
-    "blog/",
-    "blog/style-your-porch-with-garden-flags.html",
-    "products/garden-flags.html",
-    "products/digital-patterns.html",
-  ];
-
-  let xml = `<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+function redirectPage(to) {
+  const abs = `${DOMAIN}${to}`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Moved | ${SITE_NAME}</title>
+  <meta name="robots" content="noindex" />
+  <link rel="canonical" href="${abs}" />
+  <meta http-equiv="refresh" content="0; url=${to}" />
+  <script>location.replace(${JSON.stringify(to)});</script>
+</head>
+<body>
+  <p>This page has moved. <a href="${to}">Continue to ${SITE_NAME}</a>.</p>
+</body>
+</html>
 `;
-
-  staticPages.forEach((p) => {
-    const loc = p ? `${DOMAIN}/${p}` : `${DOMAIN}/`;
-    xml += `  <url><loc>${loc}</loc></url>\n`;
-  });
-
-  products.forEach((p) => {
-    xml += `  <url><loc>${DOMAIN}/products/${p.slug}.html</loc></url>\n`;
-  });
-
-  xml += `</urlset>\n`;
-  return xml;
 }
 
-// ----------------- MAIN BUILD -----------------
+function sitemap(entries) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${entries
+  .map((e) => `  <url><loc>${DOMAIN}${e.path}</loc>${e.lastmod ? `<lastmod>${e.lastmod}</lastmod>` : ""}</url>`)
+  .join("\n")}
+</urlset>
+`;
+}
+
+// ----------------- build -----------------
 
 (async function build() {
-  try {
-    console.log("\n🚀 BUILD START\n");
+  const site = fs.existsSync(SITE_FILE) ? JSON.parse(read(SITE_FILE)) : {};
+  const gaId = site.gaId || "";
 
-    ensureDir(DATA_DIR);
-    ensureDir(ASSET_PRODUCT_DIR);
+  console.log(`→ Fetching ${RSS_URL}`);
+  const feed = parseRss((await get(RSS_URL)).toString("utf8"));
+  if (!feed.length) throw new Error("Etsy RSS returned no listings; refusing to unlist every product.");
+  console.log(`✓ ${feed.length} active listings on Etsy`);
 
-    const rssItems = await fetchRssItems();
-    const products = buildProductsFromRss(rssItems);
+  // Merge: feed wins for active listings; anything missing from the feed is inactive.
+  const known = new Map(loadProducts().map((p) => [p.id, p]));
+  for (const p of known.values()) p.active = false;
+  for (const item of feed) known.set(item.id, { ...(known.get(item.id) || {}), ...item, active: true });
 
-    await hydrateProductImages(products);
+  const all = [...known.values()].map(finalize);
+  const active = all.filter((p) => p.active).sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
 
-    // Sort by title for deterministic order
-    products.sort((a, b) => a.title.localeCompare(b.title));
+  for (const p of active) p.image = await downloadImage(p);
 
-    // Save JSON for debugging
-    writeFile(
-      path.join(DATA_DIR, "products.json"),
-      JSON.stringify(
-        products.map((p) => ({
-          slug: p.slug,
-          title: p.title,
-          type: p.type,
-          description: p.description,
-          price: p.price,
-          etsy: p.etsy,
-          image: p.imageWebPath,
+  write(
+    DATA_FILE,
+    JSON.stringify(
+      all
+        .sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name))
+        .map(({ id, name, etsyTitle, type, description, price, etsy, imageRemote, updated, active }) => ({
+          id, name, etsyTitle, type, description, price, etsy, imageRemote, updated, active,
         })),
-        null,
-        2
-      )
-    );
-    console.log("✓ Saved data/products.json");
+      null,
+      2
+    ) + "\n"
+  );
 
-    const gardenFlags = products.filter((p) => p.type === "garden-flag");
-    const digitalPatterns = products.filter(
-      (p) => p.type === "digital-pattern"
-    );
-
-    // Product pages
-    products.forEach((p) => {
-      const html = renderProductPage(p);
-      const outPath = path.join(OUT_ROOT, "products", `${p.slug}.html`);
-      writeFile(outPath, html);
-      // console.log("✓ Product page:", outPath);
-    });
-
-    // Category pages
-    const gardenFlagsPage = renderCategoryPage({
-      title: "Garden Flags",
-      slug: "garden-flags",
-      intro:
-        "Decorative garden flags for porches, patios, balconies, and front yards – featuring plants, dogs, kindness, and eco-friendly messages.",
-      items: gardenFlags,
-    });
-    writeFile(
-      path.join(OUT_ROOT, "products", "garden-flags.html"),
-      gardenFlagsPage
-    );
-
-    const digitalPatternsPage = renderCategoryPage({
-      title: "Digital Seamless Patterns",
-      slug: "digital-patterns",
-      intro:
-        "High-resolution seamless patterns for fabric, wrapping paper, print-on-demand products, and digital craft projects.",
-      items: digitalPatterns,
-    });
-    writeFile(
-      path.join(OUT_ROOT, "products", "digital-patterns.html"),
-      digitalPatternsPage
-    );
-
-    // Shop page
-    const shopHtml = renderShopPage(gardenFlags, digitalPatterns);
-    writeFile(path.join(OUT_ROOT, "shop.html"), shopHtml);
-
-    // Home page
-    const homeHtml = renderHomePage(products);
-    writeFile(path.join(OUT_ROOT, "index.html"), homeHtml);
-
-    // Blog index
-    const blogHtml = renderBlogIndexPage();
-    writeFile(path.join(OUT_ROOT, "blog", "index.html"), blogHtml);
-
-    // Sitemap
-    const sitemap = buildSitemap(products);
-    writeFile(path.join(OUT_ROOT, "sitemap.xml"), sitemap);
-    console.log("✓ Sitemap: sitemap.xml");
-
-    console.log("\n✅ BUILD COMPLETE — images, cards, and pages generated.\n");
-  } catch (err) {
-    console.error("\n❌ BUILD FAILED:", err);
-    process.exit(1);
+  // Product pages
+  const keep = new Set();
+  for (const p of active) {
+    const file = `${p.slug}.html`;
+    write(path.join(PRODUCTS_DIR, file), productPage(p, gaId));
+    keep.add(file);
   }
-})();
+
+  // Category pages + shop
+  const groups = Object.fromEntries(Object.keys(CATEGORIES).map((t) => [t, active.filter((p) => p.type === t)]));
+  for (const type of Object.keys(CATEGORIES)) {
+    const file = `${CATEGORIES[type].slug}.html`;
+    keep.add(file);
+    if (groups[type].length) write(path.join(PRODUCTS_DIR, file), categoryPage(type, groups[type], gaId));
+    else write(path.join(PRODUCTS_DIR, file), redirectPage("/shop.html"));
+  }
+  write(path.join(ROOT, "shop.html"), shopPage(groups, gaId));
+
+  // Every other product file (old slugs, duplicates, unlisted items) becomes a redirect.
+  const byId = new Map(active.map((p) => [p.id, p]));
+  let redirects = 0;
+  for (const file of fs.readdirSync(PRODUCTS_DIR)) {
+    if (!file.endsWith(".html") || keep.has(file)) continue;
+    const id = (file.match(/(\d{8,})\.html$/) || [])[1];
+    const target = id && byId.has(id) ? `/products/${byId.get(id).slug}.html` : "/shop.html";
+    write(path.join(PRODUCTS_DIR, file), redirectPage(target));
+    redirects++;
+  }
+
+  // Remove product images nothing uses any more.
+  const usedImages = new Set(active.map((p) => p.image && path.basename(p.image)));
+  for (const file of fs.readdirSync(IMG_DIR)) {
+    if (file.endsWith(".jpg") && !usedImages.has(file)) fs.unlinkSync(path.join(IMG_DIR, file));
+  }
+
+  // Homepage: her hand-designed template, with the featured grid filled in.
+  const home = read(HOME_TEMPLATE)
+    .replace("{{FEATURED}}", active.slice(0, 6).map(card).join(""))
+    .replace("{{HEADER}}", HEADER)
+    .replace("{{FOOTER}}", FOOTER);
+  write(path.join(ROOT, "index.html"), setAnalytics(home, gaId));
+
+  // Hand-written pages: only refresh the analytics block.
+  for (const rel of HAND_PAGES) {
+    const p = path.join(ROOT, rel);
+    if (fs.existsSync(p)) write(p, setAnalytics(read(p), gaId));
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  write(
+    path.join(ROOT, "sitemap.xml"),
+    sitemap([
+      { path: "/", lastmod: today },
+      { path: "/shop.html", lastmod: today },
+      ...Object.keys(CATEGORIES)
+        .filter((t) => groups[t].length)
+        .map((t) => ({ path: `/products/${CATEGORIES[t].slug}.html`, lastmod: today })),
+      { path: "/about.html" },
+      { path: "/blog/" },
+      { path: "/blog/style-your-porch-with-garden-flags.html" },
+      ...active.map((p) => ({ path: `/products/${p.slug}.html`, lastmod: p.updated })),
+    ])
+  );
+
+  const inactive = all.filter((p) => !p.active);
+  console.log(`✓ ${active.length} product pages, ${redirects} redirects, analytics ${gaId ? "on (" + gaId + ")" : "off"}`);
+  if (inactive.length) console.log(`  No longer on Etsy (hidden): ${inactive.map((p) => p.name).join("; ")}`);
+})().catch((err) => {
+  console.error("✗ BUILD FAILED:", err.message);
+  process.exit(1);
+});

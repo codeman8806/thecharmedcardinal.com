@@ -27,6 +27,20 @@
     "articleSection": "Home decor"
   }
   </script>
+  <!-- analytics:start -->
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-8RBD0QMCQ8"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-8RBD0QMCQ8');
+    // Clicks through to Etsy are the site's "sales", so log them.
+    document.addEventListener('click', function (e) {
+      var a = e.target.closest && e.target.closest('a[href*="etsy.com"]');
+      if (a) gtag('event', 'etsy_click', { link_url: a.href, page_path: location.pathname, transport_type: 'beacon' });
+    }, true);
+  </script>
+  <!-- analytics:end -->
 </head>
 <body>
   <header class="site-header">
@@ -43,7 +57,7 @@
         <a href="../shop.html">Shop</a>
         <a href="../about.html">About</a>
         <a href="index.html">Blog</a>
-        <a href="../index.html#contact">Contact</a>
+        <a href="https://www.etsy.com/shop/thecharmedcardinal" target="_blank" rel="noopener noreferrer">Etsy Shop</a>
       </nav>
     </div>
   </header>

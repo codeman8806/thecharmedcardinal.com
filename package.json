@@ -1,0 +1,8 @@
+{
+  "name": "thecharmedcardinal.com",
+  "private": true,
+  "description": "Static site for The Charmed Cardinal Etsy shop",
+  "scripts": {
+    "build": "node scripts/build.js"
+  }
+}
